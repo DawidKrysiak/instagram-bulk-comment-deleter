@@ -1,219 +1,529 @@
+
 /**
- * Instagram Bulk Comments Deletion Script
+ * Instagram Bulk Comments Deletion
  *
- * Extended Version:
- * Only deletes comments that DO NOT contain a specific string marker.
+ * Updated for Instagram's newer wbloks_1 DOM.
  *
- * Marker example:
- * "!i!"  → comment will be kept
+ * Keeps comments containing KEEP_STRING.
+ * Deletes everything else, in batches of MAX.
  *
- * Everything else → deleted
+ * Bulk deletion automatically exits Select mode.
+ * The script waits for that, then starts the next batch.
+ *
+ * Stop at any time with:
+ * window.__STOP_IG_BULK_DELETE__ = true
  */
 
 (async function instagramBulkDelete() {
+
   window.__STOP_IG_BULK_DELETE__ = false;
 
-  /**
-   * Runtime configuration.
-   */
-  const MAX = 10;
+  // ==========================================
+  // CONFIGURATION
+  // ==========================================
+
+  const MAX = 40;
   const KEEP_STRING = "!i!";
 
-  const CYCLE_DELAY = 20000;
-  const SELECT_DELAY = 1200;
-  const ICON_DELAY = 700;
-  const DELETE_DELAY = 1500;
+  const DELETE_ENABLED = true;
 
-  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const CYCLE_DELAY = 15000;
+  const SELECT_DELAY = 1000;
+  const ICON_DELAY = 500;
+  const DELETE_DELAY = 1200;
 
-  /**
-   * Simulates real pointer click (Bloks UI ignores .click())
-   */
-  function realClick(element) {
-    element.scrollIntoView({ block: "center" });
+  const SELECT_LABELS = ["Select", "Wybierz"];
+  const DELETE_LABELS = ["Delete", "Usuń"];
 
-    ["mousedown", "mouseup", "click"].forEach((eventType) => {
-      element.dispatchEvent(
-        new MouseEvent(eventType, {
-          view: window,
-          bubbles: true,
-          cancelable: true,
-          buttons: 1,
-        }),
-      );
+  const sleep = ms =>
+    new Promise(resolve => setTimeout(resolve, ms));
+
+  // ==========================================
+  // HELPERS
+  // ==========================================
+
+  function isVisible(el) {
+    if (!el) return false;
+
+    const r = el.getBoundingClientRect();
+    const style = getComputedStyle(el);
+
+    return (
+      r.width > 0 &&
+      r.height > 0 &&
+      style.display !== "none" &&
+      style.visibility !== "hidden"
+    );
+  }
+
+  function realClick(el) {
+    if (!el || !isVisible(el)) return false;
+
+    el.scrollIntoView({
+      block: "center",
+      inline: "nearest"
     });
+
+    const r = el.getBoundingClientRect();
+
+    const options = {
+      bubbles: true,
+      cancelable: true,
+      view: window,
+      clientX: r.left + r.width / 2,
+      clientY: r.top + r.height / 2,
+      button: 0,
+      buttons: 1
+    };
+
+    el.dispatchEvent(
+      new MouseEvent("mousedown", options)
+    );
+
+    el.dispatchEvent(
+      new MouseEvent("mouseup", {
+        ...options,
+        buttons: 0
+      })
+    );
+
+    el.dispatchEvent(
+      new MouseEvent("click", {
+        ...options,
+        buttons: 0
+      })
+    );
+
+    return true;
   }
 
-  /**
-   * Find the "Select" button
-   */
-  function findSelectButton() {
-    return [
-      ...document.querySelectorAll(
-        'div[data-bloks-name="bk.components.Flexbox"]'
-      ),
-    ].find((el) => el.innerText?.trim() === "Select");
-  }
+  async function waitFor(fn, timeout = 8000) {
+    const end = Date.now() + timeout;
 
-  /**
-   * Activate selection mode
-   */
-  async function activateSelectMode() {
-    const selectBtn = findSelectButton();
+    while (Date.now() < end) {
+      if (window.__STOP_IG_BULK_DELETE__) return null;
 
-    if (!selectBtn) {
-      throw new Error("Select control not found");
+      const result = fn();
+
+      if (result) return result;
+
+      await sleep(250);
     }
 
-    realClick(selectBtn);
-    await sleep(SELECT_DELAY);
+    return null;
   }
 
-  /**
-   * Get unselected comment icons
-   */
+  // ==========================================
+  // SELECT CONTROL
+  // ==========================================
+
+  function findSelectTarget() {
+    const spans = [
+      ...document.querySelectorAll("span")
+    ];
+
+    const label = spans.find(el =>
+      isVisible(el) &&
+      SELECT_LABELS.includes(el.innerText?.trim())
+    );
+
+    if (!label) return null;
+
+    const target = label.parentElement;
+
+    if (
+      target &&
+      isVisible(target) &&
+      getComputedStyle(target).pointerEvents !== "none"
+    ) {
+      return target;
+    }
+
+    return null;
+  }
+
+  // ==========================================
+  // INSTAGRAM DOM SELECTORS
+  // ==========================================
+
   function getSelectableIcons() {
-    return document.querySelectorAll(
-      'div[data-bloks-name="ig.components.Icon"][style*="circle__outline"]'
-    );
+    return [
+      ...document.querySelectorAll(
+        'div[style*="circle__outline"]'
+      )
+    ].filter(isVisible);
   }
 
-  /**
-   * Extract comment text associated with an icon
-   */
+  function getCommentRowFromIcon(icon) {
+    let el = icon.parentElement;
+
+    for (let i = 0; el && i < 10; i++, el = el.parentElement) {
+      if (
+        el.getAttribute("role") === "button" &&
+        el.innerText?.trim().length > 0
+      ) {
+        return el;
+      }
+    }
+
+    return null;
+  }
+
   function getCommentTextFromIcon(icon) {
-    const row = icon.closest('[data-bloks-name="bk.components.Flexbox"]');
-    if (!row) return "";
-
-    const spans = row.querySelectorAll(
-      'span[data-bloks-name="bk.components.TextSpan"]'
-    );
-
-    return [...spans].map((s) => s.innerText).join(" ");
+    const row = getCommentRowFromIcon(icon);
+    return row?.innerText?.trim() || "";
   }
 
-  /**
-   * Select comments that DO NOT contain KEEP_STRING
-   */
+  // ==========================================
+  // FIND THE ACTUAL BULK DELETE BUTTON
+  // ==========================================
+
+  function findBulkDeleteButton() {
+
+    const candidates = [
+      ...document.querySelectorAll(
+        '[role="button"]'
+      )
+    ].filter(el =>
+      isVisible(el) &&
+      DELETE_LABELS.includes(el.innerText?.trim()) &&
+      getComputedStyle(el).pointerEvents !== "none"
+    );
+
+    // The bulk toolbar has an ancestor containing
+    // text such as "40 selected".
+    const bulkCandidates = candidates.filter(button => {
+
+      let node = button.parentElement;
+
+      for (let i = 0; node && i < 8; i++, node = node.parentElement) {
+        if (/\d+\s+selected/i.test(node.innerText || "")) {
+          return true;
+        }
+      }
+
+      return false;
+    });
+
+    if (bulkCandidates.length !== 1) {
+      console.warn(
+        "Expected exactly one actionable bulk Delete button.",
+        {
+          candidates: candidates.length,
+          bulkCandidates: bulkCandidates.length
+        }
+      );
+
+      return null;
+    }
+
+    return bulkCandidates[0];
+  }
+
+  // ==========================================
+  // SELECTION MODE
+  // ==========================================
+
+  async function activateSelectMode() {
+
+    const existingIcons = getSelectableIcons();
+
+    if (existingIcons.length > 0) {
+      console.log(
+        `Selection mode already active (${existingIcons.length} checkboxes)`
+      );
+      return;
+    }
+
+    const selectTarget = findSelectTarget();
+
+    if (!selectTarget) {
+      throw new Error(
+        "Select control not found and selection mode is not active"
+      );
+    }
+
+    console.log("Activating selection mode");
+
+    realClick(selectTarget);
+
+    const icons = await waitFor(() => {
+      const found = getSelectableIcons();
+      return found.length > 0 ? found : null;
+    }, 10000);
+
+    if (!icons) {
+      throw new Error(
+        "Selection mode did not activate: no checkboxes appeared"
+      );
+    }
+
+    console.log(
+      `Selection mode activated (${icons.length} checkboxes)`
+    );
+  }
+
+  // ==========================================
+  // SELECT COMMENTS
+  // ==========================================
+
   async function selectComments(max) {
+
     const icons = getSelectableIcons();
-    if (!icons.length) return 0;
+
+    console.log("Checkboxes found:", icons.length);
 
     let selected = 0;
+    let kept = 0;
+    let skipped = 0;
 
     for (const icon of icons) {
+
+      if (window.__STOP_IG_BULK_DELETE__) break;
       if (selected >= max) break;
 
-      const commentText = getCommentTextFromIcon(icon);
+      const row = getCommentRowFromIcon(icon);
 
-      if (commentText.includes(KEEP_STRING)) {
-        console.log("Skipping (marker found):", commentText);
+      if (!row) {
+        console.warn("Skipping: comment row not found");
+        skipped++;
         continue;
       }
 
-      icon.scrollIntoView({ behavior: "smooth", block: "center" });
-      await sleep(400);
+      const commentText = getCommentTextFromIcon(icon);
 
-      const button = icon.closest('[role="button"]');
-      if (!button) continue;
+      if (!commentText) {
+        console.warn("Skipping: comment text unavailable");
+        skipped++;
+        continue;
+      }
 
-      realClick(button);
+      if (commentText.includes(KEEP_STRING)) {
+        console.log("KEEP:", commentText);
+        kept++;
+        continue;
+      }
 
-      selected++;
+      if (!isVisible(row)) {
+        skipped++;
+        continue;
+      }
 
-      console.log("Selected for deletion:", commentText);
+      row.scrollIntoView({
+        block: "center"
+      });
+
+      await sleep(300);
+
+      console.log("SELECT:", commentText);
+
+      if (realClick(row)) {
+        selected++;
+      }
 
       await sleep(ICON_DELAY);
     }
 
+    console.log(
+      `Selection summary: ${selected} selected, ${kept} kept, ${skipped} skipped`
+    );
+
     return selected;
   }
 
-  /**
-   * Locate Bloks delete button
-   */
-  function findBloksDeleteButton() {
-    const deleteText = [
-      ...document.querySelectorAll(
-        'span[data-bloks-name="bk.components.TextSpan"]'
-      ),
-    ].find((span) => span.innerText?.trim() === "Delete");
+  // ==========================================
+  // BULK DELETE
+  // ==========================================
 
-    if (!deleteText) return null;
+  async function clickDelete() {
 
-    return deleteText.closest('div[style*="pointer-events: auto"]');
-  }
-
-  /**
-   * Trigger delete action
-   */
-  async function clickBloksDelete() {
     await sleep(SELECT_DELAY);
 
-    const deleteBtn = findBloksDeleteButton();
+    const deleteBtn = await waitFor(
+      () => findBulkDeleteButton()
+    );
 
     if (!deleteBtn) {
-      throw new Error("Bloks Delete control not found");
+      throw new Error(
+        "Actionable bulk Delete button not found"
+      );
     }
 
-    realClick(deleteBtn);
+    console.log(
+      "Clicking bulk Delete:",
+      deleteBtn.outerHTML.slice(0, 300)
+    );
+
+    if (!realClick(deleteBtn)) {
+      throw new Error("Could not click bulk Delete button");
+    }
+
+    await sleep(DELETE_DELAY);
   }
 
-  /**
-   * Find confirmation modal delete button
-   */
-  function findModalDeleteButton() {
-    return [...document.querySelectorAll("button")].find(
-      (btn) => btn.innerText?.trim() === "Delete"
+  // ==========================================
+  // WAIT FOR INSTAGRAM TO EXIT SELECT MODE
+  // ==========================================
+
+  // ==========================================
+  // CONFIRM BULK DELETION
+  // ==========================================
+
+  async function confirmBulkDelete() {
+
+    console.log("Waiting for bulk deletion confirmation button");
+
+    const confirmButton = await waitFor(() => {
+
+      const buttons = [
+        ...document.querySelectorAll("button")
+      ].filter(el =>
+        isVisible(el) &&
+        DELETE_LABELS.includes(el.innerText?.trim())
+      );
+
+      // The confirmation popup has Delete and Cancel
+      // as sibling buttons inside the same container.
+      return buttons.find(button => {
+        const parent = button.parentElement;
+
+        if (!parent) return false;
+
+        const siblingButtons = [
+          ...parent.querySelectorAll("button")
+        ].map(el => el.innerText?.trim());
+
+        return (
+          siblingButtons.some(t => DELETE_LABELS.includes(t)) &&
+          siblingButtons.some(t => ["Cancel", "Anuluj"].includes(t))
+        );
+      });
+
+    }, 15000);
+
+    if (!confirmButton) {
+      throw new Error(
+        "Bulk confirmation button not found. Nothing further clicked."
+      );
+    }
+
+    console.log(
+      "Confirming bulk deletion:",
+      confirmButton.outerHTML
+    );
+
+    realClick(confirmButton);
+
+    // Wait for the confirmation popup to disappear.
+    const closed = await waitFor(() => {
+      return !isVisible(confirmButton);
+    }, 20000);
+
+    if (!closed) {
+      throw new Error(
+        "Bulk confirmation button did not disappear."
+      );
+    }
+
+    console.log("Bulk deletion confirmed; confirmation popup closed");
+  }
+
+  async function waitForBulkDeletion() {
+
+    console.log(
+      "Waiting for Instagram to finish bulk deletion and exit Select mode"
+    );
+
+    const normalMode = await waitFor(() => {
+
+      const selectButton = findSelectTarget();
+      const icons = getSelectableIcons();
+
+      if (selectButton && icons.length === 0) {
+        return selectButton;
+      }
+
+      return null;
+
+    }, 30000);
+
+    if (!normalMode) {
+      throw new Error(
+        "Instagram did not return to normal mode after bulk deletion. Stopping safely."
+      );
+    }
+
+    console.log(
+      "Bulk deletion action completed; Instagram returned to normal mode"
     );
   }
 
-  /**
-   * Confirm final deletion
-   */
-  async function confirmFinalDelete() {
-    await sleep(DELETE_DELAY);
+  // ==========================================
+  // MAIN LOOP
+  // ==========================================
 
-    const modalDeleteBtn = findModalDeleteButton();
-
-    if (!modalDeleteBtn) {
-      throw new Error("Final confirmation button not found");
-    }
-
-    modalDeleteBtn.focus();
-
-    await sleep(100);
-
-    modalDeleteBtn.click();
-  }
-
-  /**
-   * Main execution loop
-   */
   let cycle = 1;
 
+  console.log("Instagram bulk deletion started");
+
+  console.log(
+    DELETE_ENABLED
+      ? "DELETION ENABLED"
+      : "SELECTION-ONLY MODE"
+  );
+
   while (!window.__STOP_IG_BULK_DELETE__) {
+
     try {
+
+      console.log(`========== CYCLE ${cycle} ==========`);
+
       await activateSelectMode();
 
-      const deletedCount = await selectComments(MAX);
+      const count = await selectComments(MAX);
 
-      if (!deletedCount) {
-        console.log("No deletable comments found");
+      if (window.__STOP_IG_BULK_DELETE__) break;
+
+      if (!count) {
+        console.log("No eligible comments selected. Stopping.");
         break;
       }
 
-      await clickBloksDelete();
-      await confirmFinalDelete();
+      console.log(`Selected ${count} comments`);
 
-      console.log(`Cycle ${cycle}: deleted ${deletedCount} comments`);
+      if (!DELETE_ENABLED) {
+        console.log(
+          "TEST MODE: deletion disabled. Inspect selected comments."
+        );
+        break;
+      }
+
+      await clickDelete();
+
+      await confirmBulkDelete();
+
+      await waitForBulkDeletion();
+
+      console.log(
+        `Cycle ${cycle}: bulk deletion submitted for ${count} comments`
+      );
 
       cycle++;
 
+      console.log(
+        `Waiting ${CYCLE_DELAY / 1000}s before next batch`
+      );
+
       await sleep(CYCLE_DELAY);
+
     } catch (error) {
-      console.warn("Execution stopped:", error.message);
+
+      console.error("EXECUTION STOPPED:", error);
+
       break;
     }
   }
+
+  console.log("Instagram bulk deletion stopped");
+
 })();
