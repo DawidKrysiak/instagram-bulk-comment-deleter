@@ -117,29 +117,76 @@
   // SELECT CONTROL
   // ==========================================
 
-  function findSelectTarget() {
-    const spans = [
-      ...document.querySelectorAll("span")
-    ];
+  function isClickable(el) {
+    if (!el || !isVisible(el)) return false;
 
-    const label = spans.find(el =>
-      isVisible(el) &&
-      SELECT_LABELS.includes(el.innerText?.trim())
+    const style = getComputedStyle(el);
+    if (style.pointerEvents === "none") return false;
+
+    return (
+      el.tagName === "BUTTON" ||
+      el.tagName === "A" ||
+      el.getAttribute("role") === "button" ||
+      el.hasAttribute("tabindex") ||
+      style.cursor === "pointer"
     );
+  }
 
-    if (!label) return null;
+  // Text belonging to the element itself, ignoring nested elements.
+  function ownText(el) {
+    return [...el.childNodes]
+      .filter(n => n.nodeType === Node.TEXT_NODE)
+      .map(n => n.textContent)
+      .join("")
+      .trim();
+  }
 
-    const target = label.parentElement;
+  function matchesSelectLabel(el) {
+    return (
+      SELECT_LABELS.includes(ownText(el)) ||
+      SELECT_LABELS.includes(el.getAttribute("aria-label")?.trim())
+    );
+  }
 
-    if (
-      target &&
-      isVisible(target) &&
-      getComputedStyle(target).pointerEvents !== "none"
-    ) {
-      return target;
+  function findSelectTarget() {
+    // Any element type: Instagram keeps moving this label
+    // between span/div/button.
+    const labels = [
+      ...document.querySelectorAll("body *")
+    ].filter(el => matchesSelectLabel(el) && isVisible(el));
+
+    for (const label of labels) {
+      // Walk up to the nearest actually clickable ancestor.
+      let el = label;
+
+      for (let i = 0; el && i < 8; i++, el = el.parentElement) {
+        if (isClickable(el)) return el;
+      }
     }
 
     return null;
+  }
+
+  function logSelectDiagnostics() {
+    const hits = [
+      ...document.querySelectorAll("body *")
+    ].filter(el =>
+      SELECT_LABELS.some(l =>
+        ownText(el).includes(l) ||
+        el.getAttribute("aria-label")?.includes(l)
+      )
+    );
+
+    console.warn(
+      `Select diagnostics: ${hits.length} element(s) mention a Select label`,
+      hits.map(el => ({
+        el,
+        visible: isVisible(el),
+        pointerEvents: getComputedStyle(el).pointerEvents,
+        html: el.outerHTML.slice(0, 200),
+        parentHtml: el.parentElement?.outerHTML.slice(0, 300)
+      }))
+    );
   }
 
   // ==========================================
@@ -235,9 +282,14 @@
       return;
     }
 
-    const selectTarget = findSelectTarget();
+    // The activity page renders lazily; give it time.
+    const selectTarget = await waitFor(
+      () => findSelectTarget(),
+      10000
+    );
 
     if (!selectTarget) {
+      logSelectDiagnostics();
       throw new Error(
         "Select control not found and selection mode is not active"
       );
